@@ -10,6 +10,9 @@
     plus optionally the /style slash command, the style-maker skill, and a
     per-turn style-reminder hook.
 
+    Run from a local checkout of the repo and it installs from the files next
+    to it instead of downloading, so local edits can be tested before pushing.
+
 .PARAMETER Style
     One or more style names to install. If exactly one is given, it is also
     made the active style in ~/.claude/settings.json.
@@ -21,6 +24,14 @@
 .PARAMETER List
     Print available style names and exit. No files are written.
 
+.PARAMETER Body
+    Print one style's body - the file minus its YAML frontmatter - to stdout
+    and exit. For agents that read plain instruction files instead of Claude
+    Code output styles. Mirrors install.sh --body.
+
+.PARAMETER Help
+    Print usage and exit 0. Also available as -h.
+
 .PARAMETER Enforce
     Also install a UserPromptSubmit hook that re-injects the active style's
     reminder every turn. Claude Code only does this natively for its built-in
@@ -30,17 +41,28 @@
     Override the Claude config directory. Defaults to $env:CLAUDE_DIR, then
     ~/.claude.
 
+.PARAMETER Repo
+    owner/name of the GitHub repo to install from. Defaults to
+    smixs/awesome-claude-output-styles. Setting $env:RAW to a raw base URL
+    overrides repo and ref together, mirroring install.sh's RAW variable.
+
 .PARAMETER Ref
     Git ref (branch or tag) to install from. Defaults to 'main'.
 
 .EXAMPLE
-    .\install-output-styles.ps1 -All
+    .\install.ps1 -All
 
 .EXAMPLE
-    .\install-output-styles.ps1 eli15 -Enforce
+    .\install.ps1 eli15 -Enforce
 
 .EXAMPLE
-    .\install-output-styles.ps1 -List
+    .\install.ps1 -List
+
+.EXAMPLE
+    .\install.ps1 -Body eli15 > AGENTS.md
+
+.EXAMPLE
+    .\install.ps1 -All -Repo johnwang16/awesome-claude-output-styles -Ref windows-installer
 #>
 [CmdletBinding(DefaultParameterSetName = 'Style')]
 param(
@@ -53,9 +75,18 @@ param(
     [Parameter(ParameterSetName = 'List', Mandatory = $true)]
     [switch] $List,
 
+    [Parameter(ParameterSetName = 'Body', Mandatory = $true)]
+    [string] $Body,
+
+    [Parameter(ParameterSetName = 'Help', Mandatory = $true)]
+    [Alias('h')]
+    [switch] $Help,
+
     [switch] $Enforce,
 
     [string] $ClaudeDir,
+
+    [string] $Repo,
 
     [string] $Ref = 'main'
 )
@@ -69,15 +100,75 @@ $ProgressPreference = 'SilentlyContinue'
 try {
     [Net.ServicePointManager]::SecurityProtocol =
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-} catch { }
+} catch {
+    Write-Warning "Could not enable TLS 1.2 ($($_.Exception.Message.Trim())). Downloads may fail with a generic SSL error on this runtime."
+}
 
 if (-not $ClaudeDir) {
     $ClaudeDir = if ($env:CLAUDE_DIR) { $env:CLAUDE_DIR } else { Join-Path $HOME '.claude' }
 }
 
-$Repo = 'smixs/awesome-claude-output-styles'
-$Raw  = "https://raw.githubusercontent.com/$Repo/$Ref"
-$Api  = "https://api.github.com/repos/$Repo/contents"
+$DefaultRepo = 'smixs/awesome-claude-output-styles'
+
+# [System.Uri] collapses '..' segments before the request is sent, so an
+# unvalidated ref like '../../someone/else/main' walks out past owner/repo and
+# silently installs from a different repo. Git forbids '..' in ref names
+# anyway, so rejecting it costs nothing legitimate.
+function Assert-SafePathPart {
+    param(
+        [Parameter(Mandatory = $true)][string] $Value,
+        [Parameter(Mandatory = $true)][string] $What
+    )
+    if ($Value -match '(^|[\\/])\.\.([\\/]|$)') {
+        throw "$What contains a '..' path segment ('$Value'), which would redirect the download outside the repo. Refusing."
+    }
+    if ($Value -match '[\\\s?#]') {
+        throw "$What contains an illegal character ('$Value'). Use a plain branch or tag name."
+    }
+}
+
+# Style names become both a URL segment and a filename under $ClaudeDir, so
+# anything outside this alphabet - including a leading dot - is rejected.
+function Test-SafeStyleName {
+    param([Parameter(Mandatory = $true)][string] $Name)
+    return ($Name -match '^[A-Za-z0-9][A-Za-z0-9._-]*$')
+}
+
+function ConvertTo-UrlPath {
+    param([Parameter(Mandatory = $true)][string] $Value)
+    return (($Value -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+}
+
+if (-not $Repo) { $Repo = $DefaultRepo }
+Assert-SafePathPart -Value $Repo -What 'Repo'
+if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+    throw "Repo must be in owner/name form, got '$Repo'."
+}
+Assert-SafePathPart -Value $Ref -What 'Ref'
+
+# $env:RAW overrides the raw base URL outright, matching install.sh. When it
+# points at raw.githubusercontent.com the repo and ref are recovered from it so
+# the API listing follows too; any other host means no listing, so the built-in
+# style list is used instead.
+$Api = $null
+if ($env:RAW) {
+    $Raw = $env:RAW.TrimEnd('/')
+    if ($Raw -match '^https://raw\.githubusercontent\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/(.+)$') {
+        $Repo = "$($Matches[1])/$($Matches[2])"
+        $Ref  = $Matches[3]
+        $Api  = "https://api.github.com/repos/$Repo/contents"
+    }
+} else {
+    $Raw = "https://raw.githubusercontent.com/$Repo/$(ConvertTo-UrlPath $Ref)"
+    $Api = "https://api.github.com/repos/$Repo/contents"
+}
+
+# Run from a checkout -> install the files sitting next to this script, no
+# network. $PSScriptRoot is empty when the script is piped into iex.
+$SelfDir = $null
+if ($PSScriptRoot -and (Test-Path -Path (Join-Path $PSScriptRoot 'output-styles\*.md'))) {
+    $SelfDir = $PSScriptRoot
+}
 
 # Fallback list, mirroring install.sh's STYLES array. Used only if the GitHub
 # API is unreachable or rate-limited (60 req/hr unauthenticated).
@@ -88,17 +179,34 @@ $FallbackStyles = @(
     'sportscaster', 'yoda', 'bedtime-story'
 )
 
-# Claude Code injects its own per-turn reminder for these, so the hook skips them.
-$BuiltInStyles = @('default', 'Proactive', 'Explanatory', 'Learning')
-
 function Write-Step { param([string] $Message) Write-Host "  $Message" }
 function Write-Ok   { param([string] $Message) Write-Host "  $Message" -ForegroundColor Green }
 function Write-Warn { param([string] $Message) Write-Host "  ! $Message" -ForegroundColor Yellow }
 
+function Show-Usage {
+    Write-Host 'Usage:' -ForegroundColor Yellow
+    Write-Host '  .\install.ps1 <style> [<style>...] [-Enforce]   install styles; a single style is activated'
+    Write-Host '  .\install.ps1 -All [-Enforce]                   install everything, activate nothing'
+    Write-Host '  .\install.ps1 -List                             show available styles'
+    Write-Host '  .\install.ps1 -Body <style>                     print a style body to stdout'
+    Write-Host ''
+    Write-Host '  -Enforce     also install the per-turn reminder hook, so the style never fades'
+    Write-Host '  -ClaudeDir   install target (default: $env:CLAUDE_DIR, else ~\.claude)'
+    Write-Host '  -Repo -Ref   source repo and git ref (default: smixs/awesome-claude-output-styles, main)'
+    Write-Host ''
+    Write-Host '  style-maker and style-command install by name, like any style.'
+    Write-Host ''
+}
+
 function Get-AvailableStyles {
+    if ($SelfDir) {
+        return @(Get-ChildItem -LiteralPath (Join-Path $SelfDir 'output-styles') -Filter '*.md' |
+            ForEach-Object { $_.BaseName })
+    }
+    if (-not $Api) { return $FallbackStyles }
     try {
-        $items = Invoke-RestMethod -Uri "$Api/output-styles?ref=$Ref" -UseBasicParsing -Headers @{
-            'User-Agent' = 'install-output-styles.ps1'
+        $items = Invoke-RestMethod -Uri "$Api/output-styles?ref=$(ConvertTo-UrlPath $Ref)" -UseBasicParsing -Headers @{
+            'User-Agent' = 'install.ps1'
             'Accept'     = 'application/vnd.github+json'
         }
         $names = @($items |
@@ -121,9 +229,21 @@ function Save-RepoFile {
     if (-not (Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
+    if ($SelfDir) {
+        $local = Join-Path $SelfDir ($RemotePath -replace '/', '\')
+        if (Test-Path -LiteralPath $local) {
+            Copy-Item -LiteralPath $local -Destination $LocalPath -Force
+            return
+        }
+    }
     # -OutFile writes the raw response bytes, preserving the file's UTF-8
     # encoding exactly. Round-tripping through a [string] would not.
-    Invoke-WebRequest -Uri "$Raw/$RemotePath" -OutFile $LocalPath -UseBasicParsing
+    $url = "$Raw/$RemotePath"
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $LocalPath -UseBasicParsing
+    } catch {
+        throw "Could not download $url - $($_.Exception.Message.Trim().TrimEnd('.')). Check -Repo/-Ref, or run -List to see what exists."
+    }
 }
 
 function Write-Utf8NoBom {
@@ -170,6 +290,19 @@ function Backup-Settings {
     }
 }
 
+# Under Set-StrictMode -Version Latest, $obj.PSObject.Properties.Name throws
+# ("The property 'Name' cannot be found on this object") when the object has no
+# properties at all - which is exactly the case for a fresh settings.json or a
+# newly-created hooks node. Indexing the collection is safe on both hosts.
+function Test-JsonProperty {
+    param(
+        [Parameter(Mandatory = $true)] $Object,
+        [Parameter(Mandatory = $true)][string] $Name
+    )
+    if ($null -eq $Object) { return $false }
+    return ($null -ne $Object.PSObject.Properties[$Name])
+}
+
 function Set-JsonProperty {
     param(
         [Parameter(Mandatory = $true)] $Object,
@@ -207,6 +340,23 @@ function Install-StyleMaker {
     Write-Ok 'skills\style-maker\SKILL.md  (ask Claude to "make my output style")'
 }
 
+# Print the style file minus its YAML frontmatter, mirroring install.sh's
+# print_body: everything after the second '---' fence.
+function Write-StyleBody {
+    param([Parameter(Mandatory = $true)][string] $Name)
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName() + '.md')
+    try {
+        Save-RepoFile -RemotePath "output-styles/$Name.md" -LocalPath $tmp
+        $fences = 0
+        foreach ($line in (Get-Content -LiteralPath $tmp -Encoding UTF8)) {
+            if ($fences -ge 2) { Write-Output $line; continue }
+            if ($line -match '^---\s*$') { $fences++ }
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # PowerShell translation of hooks/style-reminder.sh, with one fix: the upstream
 # version reads only the user settings.json, so it misses a style set in a
 # project's .claude/settings.local.json. This walks the real precedence chain.
@@ -218,7 +368,7 @@ $ReminderHookBody = @'
 # prompt once and never reinforced, so its voice fades in long sessions. This
 # emits the same reminder line for whichever custom style is active.
 #
-# Installed by install-output-styles.ps1 -Enforce.
+# Installed by install.ps1 -Enforce.
 
 $ErrorActionPreference = 'SilentlyContinue'
 
@@ -229,7 +379,9 @@ function Get-OutputStyle {
         $json = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch { return $null }
     if ($null -eq $json) { return $null }
-    if ($json.PSObject.Properties.Name -notcontains 'outputStyle') { return $null }
+    # Indexed lookup, not .Properties.Name: member enumeration over a property
+    # collection is unreliable when the JSON object is empty.
+    if ($null -eq $json.PSObject.Properties['outputStyle']) { return $null }
     return $json.outputStyle
 }
 
@@ -269,10 +421,10 @@ function Install-EnforceHook {
     Backup-Settings -Path $settingsPath
     $settings = Read-JsonFile -Path $settingsPath
 
-    if ($settings.PSObject.Properties.Name -notcontains 'hooks' -or $null -eq $settings.hooks) {
+    if (-not (Test-JsonProperty -Object $settings -Name 'hooks') -or $null -eq $settings.hooks) {
         Set-JsonProperty -Object $settings -Name 'hooks' -Value ([pscustomobject]@{})
     }
-    if ($settings.hooks.PSObject.Properties.Name -notcontains 'UserPromptSubmit' -or
+    if (-not (Test-JsonProperty -Object $settings.hooks -Name 'UserPromptSubmit') -or
         $null -eq $settings.hooks.UserPromptSubmit) {
         Set-JsonProperty -Object $settings.hooks -Name 'UserPromptSubmit' -Value @()
     }
@@ -280,10 +432,9 @@ function Install-EnforceHook {
     $groups = @($settings.hooks.UserPromptSubmit)
     $already = $false
     foreach ($group in $groups) {
-        if ($null -eq $group -or $group.PSObject.Properties.Name -notcontains 'hooks') { continue }
+        if (-not (Test-JsonProperty -Object $group -Name 'hooks')) { continue }
         foreach ($h in @($group.hooks)) {
-            if ($null -ne $h -and
-                $h.PSObject.Properties.Name -contains 'command' -and
+            if ((Test-JsonProperty -Object $h -Name 'command') -and
                 $h.command -like '*style-reminder.ps1*') { $already = $true }
         }
     }
@@ -323,12 +474,33 @@ function Set-ActiveStyle {
 
 # ---------------------------------------------------------------- main -------
 
+# bash-style help flags arrive as bare arguments, since PowerShell only binds
+# -h / -Help / -? natively. Checked before anything prints or downloads.
+if ($Help -or ($Style -and $Style[0] -in @('--help', '-help', '--h', '/?'))) {
+    Show-Usage
+    exit 0
+}
+
+# -Body is machine-consumed: stdout carries the style body and nothing else.
+if ($Body) {
+    if (-not (Test-SafeStyleName -Name $Body)) {
+        throw "illegal style name: $Body"
+    }
+    Write-StyleBody -Name $Body
+    exit 0
+}
+
 Write-Host ''
 Write-Host 'awesome-claude-output-styles' -ForegroundColor Cyan
 Write-Host "  target: $ClaudeDir"
+if ($SelfDir) {
+    Write-Host "  source: $SelfDir (local checkout)"
+} else {
+    Write-Host "  source: $Repo@$Ref"
+}
 Write-Host ''
 
-$available = Get-AvailableStyles
+$available = @(Get-AvailableStyles | Where-Object { Test-SafeStyleName -Name $_ })
 
 if ($List) {
     $available | Sort-Object | ForEach-Object { Write-Host "  $_" }
@@ -353,11 +525,7 @@ if ($All) {
 }
 
 if (-not $Style -or $Style.Count -eq 0) {
-    Write-Host 'Usage:' -ForegroundColor Yellow
-    Write-Host '  .\install-output-styles.ps1 -All [-Enforce]      install everything'
-    Write-Host '  .\install-output-styles.ps1 <style> [-Enforce]   install one and activate it'
-    Write-Host '  .\install-output-styles.ps1 -List                show available styles'
-    Write-Host ''
+    Show-Usage
     exit 1
 }
 
